@@ -13,6 +13,57 @@ public sealed class WriteTools(AdoClient ado)
         WriteIndented = false
     };
 
+    [Function("CreateSprint")]
+    public async Task<string> CreateSprint(
+        [McpToolTrigger("create_sprint", "Creates an Azure DevOps sprint iteration with optional parent path and start and finish dates.")]
+        ToolInvocationContext context,
+        [McpToolProperty("name", "Sprint name", isRequired: true)]
+        string name,
+        [McpToolProperty("parentPath", "Optional parent iteration path; omit to create under the project iteration root", isRequired: false)]
+        string? parentPath = null,
+        [McpToolProperty("startDate", "Optional sprint start date in ISO 8601 format", isRequired: false)]
+        string? startDate = null,
+        [McpToolProperty("finishDate", "Optional sprint finish date in ISO 8601 format", isRequired: false)]
+        string? finishDate = null,
+        CancellationToken ct = default)
+    {
+        try
+        {
+            var created = await ado.CreateSprintAsync(
+                name,
+                parentPath,
+                ParseDate(startDate, "startDate"),
+                ParseDate(finishDate, "finishDate"),
+                ct);
+            return JsonSerializer.Serialize(created, JsonOptions);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException)
+        {
+            return $"Error creating sprint: {ex.Message}";
+        }
+    }
+
+    [Function("DeleteSprint")]
+    public async Task<string> DeleteSprint(
+        [McpToolTrigger("delete_sprint", "Deletes an Azure DevOps sprint iteration by its exact iteration path. Work items may need a reclassification target.")]
+        ToolInvocationContext context,
+        [McpToolProperty("iterationPath", "Exact iteration path returned by list_sprints", isRequired: true)]
+        string iterationPath,
+        [McpToolProperty("reclassifyId", "Optional classification node ID to receive work items from the deleted sprint", isRequired: false)]
+        int? reclassifyId = null,
+        CancellationToken ct = default)
+    {
+        try
+        {
+            await ado.DeleteSprintAsync(iterationPath, reclassifyId, ct);
+            return $"Sprint '{iterationPath}' deleted.";
+        }
+        catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException)
+        {
+            return $"Error deleting sprint: {ex.Message}";
+        }
+    }
+
     [Function("CreateWorkItem")]
     public async Task<string> CreateWorkItem(
         [McpToolTrigger("create_work_item", "Creates a new Task, Product Backlog Item, Issue, Feature, or Epic in the Gleasons Azure DevOps project, optionally linked under a parent item.")]
@@ -29,6 +80,8 @@ public sealed class WriteTools(AdoClient ado)
         string? tags = null,
         [McpToolProperty("areaPath", "Optional Area Path (defaults to project root)", isRequired: false)]
         string? areaPath = null,
+        [McpToolProperty("iterationPath", "Optional exact sprint iteration path, returned by list_sprints", isRequired: false)]
+        string? iterationPath = null,
         CancellationToken ct = default)
     {
         try
@@ -39,7 +92,8 @@ public sealed class WriteTools(AdoClient ado)
                 ParentId: parentId,
                 Description: description,
                 Tags: tags,
-                AreaPath: areaPath);
+                AreaPath: areaPath,
+                IterationPath: iterationPath);
 
             var created = await ado.CreateWorkItemAsync(request, ct);
             return JsonSerializer.Serialize(created, JsonOptions);
@@ -52,7 +106,7 @@ public sealed class WriteTools(AdoClient ado)
 
     [Function("UpdateWorkItem")]
     public async Task<string> UpdateWorkItem(
-        [McpToolTrigger("update_work_item", "Updates fields (title, state, description, tags, area path) or changes the parent link on an existing Gleasons Azure DevOps work item by ID.")]
+        [McpToolTrigger("update_work_item", "Updates fields (title, state, description, tags, area path, iteration path) or changes the parent link on an existing Azure DevOps work item by ID.")]
         ToolInvocationContext context,
         [McpToolProperty("id", "Numeric ID of the work item to update", isRequired: true)]
         int id,
@@ -66,6 +120,8 @@ public sealed class WriteTools(AdoClient ado)
         string? tags = null,
         [McpToolProperty("areaPath", "New Area Path", isRequired: false)]
         string? areaPath = null,
+        [McpToolProperty("iterationPath", "Exact iteration path for the sprint, returned by list_sprints", isRequired: false)]
+        string? iterationPath = null,
         [McpToolProperty("addParentId", "Optional parent work item ID to link", isRequired: false)]
         int? addParentId = null,
         [McpToolProperty("removeParentId", "Optional existing parent work item ID to unlink (use with addParentId to reparent)", isRequired: false)]
@@ -81,6 +137,7 @@ public sealed class WriteTools(AdoClient ado)
                 Description: description,
                 Tags: tags,
                 AreaPath: areaPath,
+                IterationPath: iterationPath,
                 AddParentId: addParentId,
                 RemoveParentId: removeParentId);
 
@@ -112,5 +169,16 @@ public sealed class WriteTools(AdoClient ado)
         {
             return $"Error adding comment to work item {id}: {ex.Message}";
         }
+    }
+
+    private static DateTimeOffset? ParseDate(string? value, string propertyName)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return null;
+
+        if (DateTimeOffset.TryParse(value, out var result))
+            return result;
+
+        throw new InvalidOperationException($"{propertyName} must be a valid ISO 8601 date.");
     }
 }

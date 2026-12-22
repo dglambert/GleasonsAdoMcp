@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Globalization;
 using GleasonsAdoMcp.Models;
 
 namespace GleasonsAdoMcp.Services;
@@ -13,12 +14,144 @@ public sealed class AdoClient
 
     private readonly HttpClient _http;
     private readonly string _project;
+    private readonly string _team;
 
     public AdoClient(HttpClient http)
     {
         _http = http;
         _project = Environment.GetEnvironmentVariable("ADO_PROJECT")
             ?? throw new InvalidOperationException("ADO_PROJECT is required.");
+        _team = Environment.GetEnvironmentVariable("ADO_TEAM") ?? $"{_project} Team";
+    }
+
+    public async Task<IReadOnlyList<SprintSummary>> ListSprintsAsync(
+        string? timeFrame = null,
+        CancellationToken ct = default)
+    {
+        if (!string.IsNullOrWhiteSpace(timeFrame) &&
+            !new[] { "past", "current", "future" }.Contains(timeFrame, StringComparer.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException("timeFrame must be 'past', 'current', or 'future'.");
+        }
+
+        var timeframe = string.IsNullOrWhiteSpace(timeFrame)
+            ? string.Empty
+            : $"&$timeframe={Uri.EscapeDataString(timeFrame)}";
+        using var req = new HttpRequestMessage(
+            HttpMethod.Get,
+            $"{TeamSettingsPath}/iterations?{ApiVersion}{timeframe}");
+
+        var json = await SendAndReadAsync(req, ct);
+        using var doc = JsonDocument.Parse(json);
+
+        if (!doc.RootElement.TryGetProperty("values", out var values) &&
+            !doc.RootElement.TryGetProperty("value", out values))
+        {
+            return [];
+        }
+
+        return values.EnumerateArray()
+            .Select(MapSprint)
+            .ToList();
+    }
+
+    public async Task<SprintSummary> CreateSprintAsync(
+        string name,
+        string? parentPath = null,
+        DateTimeOffset? startDate = null,
+        DateTimeOffset? finishDate = null,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            throw new InvalidOperationException("name is required.");
+
+        if (startDate.HasValue && finishDate.HasValue && finishDate < startDate)
+            throw new InvalidOperationException("finishDate must be on or after startDate.");
+
+        var attributes = new Dictionary<string, string>();
+        if (startDate.HasValue)
+            attributes["startDate"] = startDate.Value.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+        if (finishDate.HasValue)
+            attributes["finishDate"] = finishDate.Value.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+
+        var payload = new Dictionary<string, object?>
+        {
+            ["name"] = name,
+            ["attributes"] = attributes
+        };
+
+        var nodePath = string.IsNullOrWhiteSpace(parentPath)
+            ? "_apis/wit/classificationnodes/Iterations"
+            : $"_apis/wit/classificationnodes/Iterations/{EncodeClassificationPath(CombinePath(parentPath, name))}";
+
+        using var nodeReq = new HttpRequestMessage(HttpMethod.Post, $"{nodePath}?{ApiVersion}")
+        {
+            Content = JsonContent(payload)
+        };
+
+        var nodeJson = await SendAndReadAsync(nodeReq, ct);
+        using var nodeDoc = JsonDocument.Parse(nodeJson);
+        var identifier = GetString(nodeDoc.RootElement, "identifier")
+            ?? throw new InvalidOperationException("Iteration identifier missing from ADO response.");
+
+        using var teamReq = new HttpRequestMessage(
+            HttpMethod.Post,
+            $"{TeamSettingsPath}/iterations?{ApiVersion}")
+        {
+            Content = JsonContent(new { id = identifier })
+        };
+
+        var teamJson = await SendAndReadAsync(teamReq, ct);
+        using var teamDoc = JsonDocument.Parse(teamJson);
+        return MapSprint(teamDoc.RootElement);
+    }
+
+    public async Task DeleteSprintAsync(
+        string iterationPath,
+        int? reclassifyId = null,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(iterationPath))
+            throw new InvalidOperationException("iterationPath is required.");
+
+        var reclassify = reclassifyId.HasValue
+            ? $"$reclassifyId={reclassifyId.Value}&"
+            : string.Empty;
+        using var req = new HttpRequestMessage(
+            HttpMethod.Delete,
+            $"_apis/wit/classificationnodes/Iterations/{EncodeClassificationPath(iterationPath)}?{reclassify}{ApiVersion}");
+
+        await SendAndReadAsync(req, ct);
+    }
+
+    public async Task<IReadOnlyList<WorkItemSummary>> ListSprintWorkItemsAsync(
+        string sprintId,
+        CancellationToken ct = default)
+    {
+        if (!Guid.TryParse(sprintId, out _))
+            throw new InvalidOperationException("sprintId must be a valid sprint ID.");
+
+        using var req = new HttpRequestMessage(
+            HttpMethod.Get,
+            $"{TeamSettingsPath}/iterations/{Uri.EscapeDataString(sprintId)}/workitems?{ApiVersion}");
+
+        var json = await SendAndReadAsync(req, ct);
+        using var doc = JsonDocument.Parse(json);
+
+        if (!doc.RootElement.TryGetProperty("workItemRelations", out var relations))
+            return [];
+
+        var ids = relations.EnumerateArray()
+            .SelectMany(relation => new[] { "source", "target" }
+                .Where(property => relation.TryGetProperty(property, out var reference) &&
+                    reference.ValueKind == JsonValueKind.Object &&
+                    reference.TryGetProperty("id", out var id) &&
+                    id.ValueKind == JsonValueKind.Number)
+                .Select(reference => relation.GetProperty(reference).GetProperty("id").GetInt32()))
+            .Distinct()
+            .ToArray();
+
+        return await GetWorkItemSummariesAsync(ids, ct);
     }
 
     public async Task<IReadOnlyList<WorkItemSummary>> ListWorkItemsAsync(
@@ -57,6 +190,9 @@ public sealed class AdoClient
         if (!string.IsNullOrWhiteSpace(filter.AreaPath))
             clauses.Add($"[System.AreaPath] UNDER '{EscapeWiql(filter.AreaPath)}'");
 
+        if (!string.IsNullOrWhiteSpace(filter.IterationPath))
+            clauses.Add($"[System.IterationPath] UNDER '{EscapeWiql(filter.IterationPath)}'");
+
         var wiql = new
         {
             query = $"SELECT [System.Id] FROM WorkItems WHERE {string.Join(" AND ", clauses)} ORDER BY [System.ChangedDate] DESC"
@@ -80,10 +216,21 @@ public sealed class AdoClient
         if (ids.Length == 0)
             return [];
 
-        var fields = "System.Id,System.WorkItemType,System.Title,System.State,System.Parent,System.Tags,System.AreaPath";
+        return await GetWorkItemSummariesAsync(ids, ct);
+    }
+
+    private async Task<IReadOnlyList<WorkItemSummary>> GetWorkItemSummariesAsync(
+        IEnumerable<int> ids,
+        CancellationToken ct)
+    {
+        var itemIds = ids.Distinct().ToArray();
+        if (itemIds.Length == 0)
+            return [];
+
+        var fields = "System.Id,System.WorkItemType,System.Title,System.State,System.Parent,System.Tags,System.AreaPath,System.IterationPath";
         using var batchReq = new HttpRequestMessage(
             HttpMethod.Get,
-            $"_apis/wit/workitems?ids={string.Join(",", ids)}&fields={fields}&{ApiVersion}");
+            $"_apis/wit/workitems?ids={string.Join(",", itemIds)}&fields={fields}&{ApiVersion}");
 
         var batchJson = await SendAndReadAsync(batchReq, ct);
         using var batchDoc = JsonDocument.Parse(batchJson);
@@ -137,6 +284,7 @@ public sealed class AdoClient
             ChildIds: childIds,
             Tags: GetString(fields, "System.Tags"),
             AreaPath: GetString(fields, "System.AreaPath"),
+            IterationPath: GetString(fields, "System.IterationPath"),
             Url: GetHtmlUrl(root),
             Comments: comments);
     }
@@ -158,6 +306,9 @@ public sealed class AdoClient
 
         if (!string.IsNullOrWhiteSpace(request.AreaPath))
             ops.Add(new { op = "add", path = "/fields/System.AreaPath", value = request.AreaPath });
+
+        if (!string.IsNullOrWhiteSpace(request.IterationPath))
+            ops.Add(new { op = "add", path = "/fields/System.IterationPath", value = request.IterationPath });
 
         if (request.ParentId.HasValue)
         {
@@ -206,6 +357,9 @@ public sealed class AdoClient
 
         if (!string.IsNullOrWhiteSpace(request.AreaPath))
             ops.Add(new { op = "add", path = "/fields/System.AreaPath", value = request.AreaPath });
+
+        if (!string.IsNullOrWhiteSpace(request.IterationPath))
+            ops.Add(new { op = "add", path = "/fields/System.IterationPath", value = request.IterationPath });
 
         if (request.RemoveParentId.HasValue)
         {
@@ -353,7 +507,24 @@ public sealed class AdoClient
             ParentId: parentId,
             Tags: GetString(fields, "System.Tags"),
             AreaPath: GetString(fields, "System.AreaPath"),
+            IterationPath: GetString(fields, "System.IterationPath"),
             Url: GetHtmlUrl(item));
+    }
+
+    private static SprintSummary MapSprint(JsonElement sprint)
+    {
+        var attributes = sprint.TryGetProperty("attributes", out var value)
+            ? value
+            : default;
+
+        return new SprintSummary(
+            Id: GetString(sprint, "identifier") ?? GetValueAsString(sprint, "id") ?? string.Empty,
+            Name: GetString(sprint, "name") ?? string.Empty,
+            Path: GetString(sprint, "path") ?? string.Empty,
+            StartDate: GetDateTimeOffset(attributes, "startDate"),
+            FinishDate: GetDateTimeOffset(attributes, "finishDate"),
+            TimeFrame: GetString(attributes, "timeFrame"),
+            Url: GetString(sprint, "url") ?? string.Empty);
     }
 
     private static string GetHtmlUrl(JsonElement item)
@@ -372,6 +543,35 @@ public sealed class AdoClient
         obj.TryGetProperty(prop, out var val) && val.ValueKind == JsonValueKind.String
             ? val.GetString()
             : null;
+
+    private static string? GetValueAsString(JsonElement obj, string prop) =>
+        obj.TryGetProperty(prop, out var val) switch
+        {
+            true when val.ValueKind == JsonValueKind.String => val.GetString(),
+            true when val.ValueKind == JsonValueKind.Number => val.ToString(),
+            _ => null
+        };
+
+    private static string CombinePath(string? parentPath, string name) =>
+        string.IsNullOrWhiteSpace(parentPath) ? name : $"{parentPath.TrimEnd('\\', '/') }\\{name}";
+
+    private static string EncodeClassificationPath(string path)
+    {
+        var segments = path.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length == 0)
+            throw new InvalidOperationException("A valid iteration path is required.");
+
+        return string.Join("/", segments.Select(Uri.EscapeDataString));
+    }
+
+    private static DateTimeOffset? GetDateTimeOffset(JsonElement obj, string prop) =>
+        obj.TryGetProperty(prop, out var val) &&
+        val.ValueKind == JsonValueKind.String &&
+        DateTimeOffset.TryParse(val.GetString(), out var result)
+            ? result
+            : null;
+
+    private string TeamSettingsPath => $"{Uri.EscapeDataString(_team)}/_apis/work/teamsettings";
 
     private static int? TryParseTrailingId(string? url)
     {

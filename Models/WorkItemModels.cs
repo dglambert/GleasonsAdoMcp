@@ -8,6 +8,7 @@ public sealed record WorkItemSummary(
     int? ParentId,
     string? Tags,
     string? AreaPath,
+    string? IterationPath,
     string Url);
 
 public sealed record WorkItemComment(
@@ -26,8 +27,18 @@ public sealed record WorkItemDetail(
     IReadOnlyList<int> ChildIds,
     string? Tags,
     string? AreaPath,
+    string? IterationPath,
     string Url,
     IReadOnlyList<WorkItemComment> Comments);
+
+public sealed record SprintSummary(
+    string Id,
+    string Name,
+    string Path,
+    DateTimeOffset? StartDate,
+    DateTimeOffset? FinishDate,
+    string? TimeFrame,
+    string Url);
 
 public sealed record WorkItemFilter(
     string? State = null,
@@ -36,6 +47,7 @@ public sealed record WorkItemFilter(
     string? SearchText = null,
     int? ParentId = null,
     string? AreaPath = null,
+    string? IterationPath = null,
     bool IncludeDone = false,
     int MaxResults = 25);
 
@@ -45,7 +57,8 @@ public sealed record CreateWorkItemRequest(
     int? ParentId = null,
     string? Description = null,
     string? Tags = null,
-    string? AreaPath = null);
+    string? AreaPath = null,
+    string? IterationPath = null);
 
 public sealed record UpdateWorkItemRequest(
     int Id,
@@ -54,5 +67,6 @@ public sealed record UpdateWorkItemRequest(
     string? Description = null,
     string? Tags = null,
     string? AreaPath = null,
+    string? IterationPath = null,
     int? AddParentId = null,
     int? RemoveParentId = null);
